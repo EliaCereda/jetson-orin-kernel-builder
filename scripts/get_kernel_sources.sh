@@ -77,16 +77,17 @@ SOURCE_FILE="public_sources.tbz2"
 log "Detected L4T version: ${L4T_MAJOR} (${L4T_MINOR})"
 log "Kernel sources directory: $KERNEL_SRC_DIR"
 
-# Check if kernel sources already exist
+# Decide what to do with existing sources. The action is only applied after the
+# new component tarballs are downloaded, so that it can cover every top-level
+# entry they install into $KERNEL_SRC_DIR (kernel/ AND the out-of-tree module
+# trees such as nvidia-oot/, nvgpu/, hwpm/, nvdisplay/, ...). Extracting a new
+# release over stale OOT trees leaves old files behind and breaks the build.
+EXISTING_ACTION="none"
 if [[ -d "$KERNEL_SRC_DIR/kernel" ]]; then
   if [[ "$FORCE_REPLACE" -eq 1 ]]; then
-    log "Forcing deletion of existing kernel sources..."
-    sudo rm -rf "$KERNEL_SRC_DIR/kernel"
+    EXISTING_ACTION="replace"
   elif [[ "$FORCE_BACKUP" -eq 1 ]]; then
-    BACKUP_TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-    BACKUP_DIR="${KERNEL_SRC_DIR}kernel_backup_${BACKUP_TIMESTAMP}"
-    log "Forcing backup of existing kernel sources to $BACKUP_DIR..."
-    sudo mv "$KERNEL_SRC_DIR/kernel" "$BACKUP_DIR"
+    EXISTING_ACTION="backup"
   else
     echo "Kernel sources already exist at $KERNEL_SRC_DIR/kernel."
     echo "What would you like to do?"
@@ -95,17 +96,9 @@ if [[ -d "$KERNEL_SRC_DIR/kernel" ]]; then
     echo "[B]ackup and download fresh sources"
     read -rp "Enter your choice (K/R/B): " USER_CHOICE
     case "$USER_CHOICE" in
-      [Rr]* ) 
-        log "Deleting existing kernel sources..."
-        sudo rm -rf "$KERNEL_SRC_DIR/kernel"
-        ;;
-      [Bb]* ) 
-        BACKUP_TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-        BACKUP_DIR="${KERNEL_SRC_DIR}kernel_backup_${BACKUP_TIMESTAMP}"
-        log "Backing up existing kernel sources to $BACKUP_DIR..."
-        sudo mv "$KERNEL_SRC_DIR/kernel" "$BACKUP_DIR"
-        ;;
-      * ) 
+      [Rr]* ) EXISTING_ACTION="replace" ;;
+      [Bb]* ) EXISTING_ACTION="backup" ;;
+      * )
         log "Keeping existing kernel sources. Skipping download."
         exit 0
         ;;
@@ -137,6 +130,37 @@ for component in "${OPTIONAL_COMPONENTS[@]}"; do
 done
 
 tar -xvf "$SOURCE_FILE" "${TAR_MEMBERS[@]}" --strip-components=2
+
+if [[ "$EXISTING_ACTION" != "none" ]]; then
+  # Every top-level entry the components install, plus the OOT build output dir
+  mapfile -t TOP_LEVEL < <(
+    for component in "${COMPONENTS[@]}"; do
+      tar -tf "$component" | sed -e 's|^\./||' | cut -d/ -f1
+    done | grep -v '^$' | sort -u
+  )
+  TOP_LEVEL+=("out")
+
+  if [[ "$EXISTING_ACTION" == "backup" ]]; then
+    BACKUP_TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+    BACKUP_DIR="${KERNEL_SRC_DIR}kernel_backup_${BACKUP_TIMESTAMP}"
+    log "Backing up existing sources to $BACKUP_DIR..."
+    sudo mkdir -p "$BACKUP_DIR"
+  else
+    log "Deleting existing sources..."
+  fi
+
+  for entry in "${TOP_LEVEL[@]}"; do
+    target="${KERNEL_SRC_DIR}${entry}"
+    [[ -e "$target" || -L "$target" ]] || continue
+    if [[ "$EXISTING_ACTION" == "backup" ]]; then
+      log "  moving $target"
+      sudo mv "$target" "$BACKUP_DIR/"
+    else
+      log "  deleting $target"
+      sudo rm -rf "$target"
+    fi
+  done
+fi
 
 # Extract each component separately into /usr/src/
 for component in "${COMPONENTS[@]}"; do
