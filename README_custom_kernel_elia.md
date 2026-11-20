@@ -71,18 +71,23 @@ LABEL elia
       INITRD /boot/initrd.img-6.8.12-<ABI>-tegra-elia
       APPEND <same as primary>
 ```
-Then flip `DEFAULT primary` -> `DEFAULT elia` and reboot.
+Don't edit DEFAULT by hand: trial-boot with `extlinux-boot` (below).
 
-**Failsafe** (installed by `install-tegra-elia.sh`): initramfs hook
-`/etc/initramfs-tools/scripts/init-bottom/elia-failsafe` resets `DEFAULT elia`
--> `DEFAULT primary` as soon as an unpromoted `*-tegra-elia` kernel mounts root,
-so any hang/crash/watchdog reset (systemd RuntimeWatchdogSec=120) after that
-boots the stock kernel. Once a boot validates (step 6):
+**Trial boot (any custom kernel):** `~/linux/extlinux-boot` gives extlinux
+grub-reboot semantics. One-time setup: `sudo bash ~/linux/extlinux-boot install`
+(initramfs hook `extlinux-oneshot` + `/usr/local/sbin/extlinux-boot`, adds
+`panic=10` to non-stock entries, rebuilds their initrds).
 ```bash
-sudo touch /boot/elia-promoted-$(uname -r)
-sudo sed -i 's/^DEFAULT primary$/DEFAULT elia/' /boot/extlinux/extlinux.conf
+sudo extlinux-boot try elia      # next boot only; fallback = current DEFAULT
+sudo reboot
+# ...validate (step 6)...
+sudo extlinux-boot set-default elia
 ```
-Caveat: it can't help if the kernel dies *before* root mounts (no UART) — see Recovery.
+The hook resets DEFAULT to the fallback as soon as the trial kernel mounts
+root, so any later hang (systemd watchdog 120 s), panic (panic=10) or power
+cycle boots the fallback. `extlinux-boot status` / `cancel` too. `try` refuses
+if the entry's initrd lacks the hook. Limit: a kernel that dies *before*
+mounting root reboots into itself — see Recovery.
 
 ## 6. Validate
 ```bash
@@ -106,7 +111,8 @@ The elia entry keeps booting the OLD custom kernel, whose modules no longer
 match the new userspace/firmware. Rebuild for the new ABI:
 ```bash
 sudo bash ~/linux/build-tegra-elia.sh      # from the new stock kernel, hours
-sudo bash ~/linux/install-tegra-elia.sh    # Image.elia, initrd, extlinux DEFAULT elia
+sudo bash ~/linux/install-tegra-elia.sh    # Image.elia, initrd, elia entry (DEFAULT unchanged)
+sudo extlinux-boot try elia && sudo reboot
 ```
 
 ## 7. DKMS modules (zfs, etc.)
