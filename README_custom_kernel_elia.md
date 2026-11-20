@@ -73,6 +73,17 @@ LABEL elia
 ```
 Then flip `DEFAULT primary` -> `DEFAULT elia` and reboot.
 
+**Failsafe** (installed by `install-tegra-elia.sh`): initramfs hook
+`/etc/initramfs-tools/scripts/init-bottom/elia-failsafe` resets `DEFAULT elia`
+-> `DEFAULT primary` as soon as an unpromoted `*-tegra-elia` kernel mounts root,
+so any hang/crash/watchdog reset (systemd RuntimeWatchdogSec=120) after that
+boots the stock kernel. Once a boot validates (step 6):
+```bash
+sudo touch /boot/elia-promoted-$(uname -r)
+sudo sed -i 's/^DEFAULT primary$/DEFAULT elia/' /boot/extlinux/extlinux.conf
+```
+Caveat: it can't help if the kernel dies *before* root mounts (no UART) — see Recovery.
+
 ## 6. Validate
 ```bash
 uname -r                                   # 6.8.12-<ABI>-tegra-elia
