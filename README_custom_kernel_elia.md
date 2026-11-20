@@ -89,6 +89,13 @@ cycle boots the fallback. `extlinux-boot status` / `cancel` too. `try` refuses
 if the entry's initrd lacks the hook. Limit: a kernel that dies *before*
 mounting root reboots into itself — see Recovery.
 
+**Root fsck:** `/etc/initramfs-tools/conf.d/fsck-root` (`FSTYPE=ext4`, set by
+`~/linux/enable-root-fsck.sh`) makes update-initramfs include fsck — fstab's
+`/dev/root` can't be resolved, so the hook otherwise skips it, and root is
+mounted rw (`rw` cmdline) so systemd-fsck-root never runs. Custom kernels then
+`fsck -a` root before mounting (Ubuntu default: full check only when dirty).
+Stock `primary` uses NVIDIA's prebuilt /boot/initrd: no fsck there.
+
 ## 6. Validate
 ```bash
 uname -r                                   # 6.8.12-<ABI>-tegra-elia
