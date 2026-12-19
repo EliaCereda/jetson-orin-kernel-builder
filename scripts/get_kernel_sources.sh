@@ -7,16 +7,19 @@
 # Logs the entire process for reference.
 #
 # Usage:
-#   ./get_kernel_sources.sh [--force-replace] [--force-backup]
+#   ./get_kernel_sources.sh [--force-replace] [--force-backup] [--l4t-version <X.Y.Z>]
 #
 # Options:
 #   --force-replace  Delete existing kernel sources and download fresh sources.
 #   --force-backup   Backup existing kernel sources before downloading new ones.
+#   --l4t-version    Fetch the sources of this L4T release (e.g. 39.2.2) instead of the
+#                    installed one, to build a kernel before upgrading the L4T packages.
 #
 # Example:
 #   ./get_kernel_sources.sh             # Interactive mode: prompts user if sources exist
 #   ./get_kernel_sources.sh --force-replace # Force delete and redownload kernel sources
 #   ./get_kernel_sources.sh --force-backup  # Backup existing sources and download new ones
+#   ./get_kernel_sources.sh --force-backup --l4t-version 39.2.2  # Sources of another release
 #
 # Logs are saved in a 'logs' directory within the script's execution path.
 #
@@ -43,6 +46,7 @@ KERNEL_SRC_DIR="/usr/src/"
 # Default behavior (interactive mode)
 FORCE_REPLACE=0
 FORCE_BACKUP=0
+L4T_VERSION=""
 
 # Check if user has sudo privileges
 if [[ $EUID -ne 0 ]]; then
@@ -57,6 +61,9 @@ while [[ "$#" -gt 0 ]]; do
   case $1 in
     --force-replace) FORCE_REPLACE=1 ;;
     --force-backup) FORCE_BACKUP=1 ;;
+    --l4t-version)
+      [[ -n "${2:-}" ]] || { echo "[ERROR] --l4t-version needs a version, e.g. 39.2.2"; exit 1; }
+      L4T_VERSION="$2"; shift ;;
     *) echo "[ERROR] Invalid option: $1" && exit 1 ;;
   esac
   shift
@@ -67,14 +74,27 @@ log() {
   echo "[INFO] $(date +"%Y-%m-%d %H:%M:%S") - ${1}" | tee -a "$LOG_FILE"
 }
 
-# Extract L4T version details using sed
-L4T_MAJOR=$(sed -n 's/^.*R\([0-9]\+\).*/\1/p' /etc/nv_tegra_release)
-L4T_MINOR=$(sed -n 's/^.*REVISION: \([0-9]\+\(\.[0-9]\+\)*\).*/\1/p' /etc/nv_tegra_release)
+# L4T version: from --l4t-version (e.g. 39.2.2 -> major 39, minor 2.2), else the installed one
+if [[ -n "$L4T_VERSION" ]]; then
+  if [[ ! "$L4T_VERSION" =~ ^([0-9]+)\.([0-9]+(\.[0-9]+)*)$ ]]; then
+    echo "[ERROR] Invalid --l4t-version '$L4T_VERSION' (expected e.g. 39.2.2)"
+    exit 1
+  fi
+  L4T_MAJOR="${BASH_REMATCH[1]}"
+  L4T_MINOR="${BASH_REMATCH[2]}"
+else
+  L4T_MAJOR=$(sed -n 's/^.*R\([0-9]\+\).*/\1/p' /etc/nv_tegra_release)
+  L4T_MINOR=$(sed -n 's/^.*REVISION: \([0-9]\+\(\.[0-9]\+\)*\).*/\1/p' /etc/nv_tegra_release)
+fi
 
 SOURCE_BASE="https://developer.nvidia.com/embedded/l4t/r${L4T_MAJOR}_release_v${L4T_MINOR}/sources"
 SOURCE_FILE="public_sources.tbz2"
 
-log "Detected L4T version: ${L4T_MAJOR} (${L4T_MINOR})"
+if [[ -n "$L4T_VERSION" ]]; then
+  log "Requested L4T version: ${L4T_MAJOR} (${L4T_MINOR}); installed: $(sed -n 's/^# \(R[0-9]* ([^)]*), REVISION: [0-9.]*\).*/\1/p' /etc/nv_tegra_release)"
+else
+  log "Detected L4T version: ${L4T_MAJOR} (${L4T_MINOR})"
+fi
 log "Kernel sources directory: $KERNEL_SRC_DIR"
 
 # Decide what to do with existing sources. The action is only applied after the
@@ -186,7 +206,9 @@ log "Using kernel source tree: $KERNEL_SOURCE_PATH"
 log "Copying current kernel config..."
 sudo zcat /proc/config.gz | sudo tee "${KERNEL_SOURCE_PATH}/.config" > /dev/null
 
-# Set the local version for the kernel build process
+# Set the local version for the kernel build process. This is taken from the running
+# kernel: with --l4t-version the ABI number in it is the old one, so set LOCALVERSION
+# yourself before building (see README_custom_kernel_elia.md, step 1).
 KERNEL_VERSION=$(uname -r)
 LOCAL_VERSION="-$(echo ${KERNEL_VERSION} | cut -d "-" -f2-)"
 cd "${KERNEL_SOURCE_PATH}"
@@ -208,3 +230,6 @@ else
 fi
 
 log "Kernel source setup complete!"
+if [[ -n "$L4T_VERSION" ]]; then
+  log "LOCALVERSION was copied from the running kernel ($LOCAL_VERSION). Set it for the new release before building."
+fi

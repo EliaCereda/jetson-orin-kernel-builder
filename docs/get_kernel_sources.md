@@ -20,7 +20,7 @@ To run this script successfully, the following are required:
 
 ## Usage
 ```bash
-./scripts/get_kernel_sources.sh [--force-replace | --force-backup]
+./scripts/get_kernel_sources.sh [--force-replace | --force-backup] [--l4t-version <X.Y.Z>]
 ```
 
 ### Options
@@ -29,6 +29,9 @@ Deletes existing kernel sources in /usr/src/kernel without prompting and downloa
 
 --force-backup:
 Backs up existing kernel sources to a timestamped directory (e.g., /usr/src/kernel_backup_YYYYMMDD_HHMMSS) without prompting and downloads fresh sources.
+
+--l4t-version <X.Y.Z>:
+Fetches the sources of the given L4T release (e.g. `39.2.2`) instead of the one in /etc/nv_tegra_release. Use it to build a custom kernel for a release before upgrading the L4T packages to it. The `.config` and `LOCALVERSION` are still taken from the running kernel, so set `LOCALVERSION` to the new release's ABI before building.
 
 If no options are provided and kernel sources already exist in /usr/src/kernel, the script will prompt you to choose an action:
 [K]eep: Retain existing sources and exit (default).
