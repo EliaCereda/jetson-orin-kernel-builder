@@ -1,0 +1,188 @@
+#!/bin/bash
+# extlinux-boot — grub-reboot semantics for Jetson extlinux.conf, for any custom kernel.
+#
+#   extlinux-boot try <label> [--fallback <label>]   boot <label> ONCE, then fall back
+#   extlinux-boot set-default <label>                make <label> permanent (promote)
+#   extlinux-boot cancel                             disarm a pending trial
+#   extlinux-boot status
+#   extlinux-boot install                            install hook + this tool (run once)
+#
+# How it works: `try` writes the fallback label to /boot/extlinux/oneshot and sets
+# DEFAULT <label>. An initramfs init-bottom hook (in every initrd built by
+# update-initramfs) sees that file as soon as root is mounted, restores DEFAULT to
+# the fallback and deletes the file. So the trial kernel boots exactly once; any
+# later reboot, hang (systemd watchdog), panic (panic=10) or power cycle boots the
+# fallback. Limit: a kernel that dies BEFORE mounting root boots itself again.
+#
+# EXTLINUX_CONF overrides the config path (for testing).
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/sbin:/sbin:$PATH
+
+CONF="${EXTLINUX_CONF:-/boot/extlinux/extlinux.conf}"
+ONESHOT="$(dirname "$CONF")/oneshot"
+HOOK=/etc/initramfs-tools/scripts/init-bottom/extlinux-oneshot
+HOOK_IN_INITRD=scripts/init-bottom/extlinux-oneshot
+OLD_HOOKS=(/etc/initramfs-tools/scripts/init-bottom/mainline-failsafe
+           /etc/initramfs-tools/scripts/init-bottom/elia-failsafe)
+STOCK_LABEL=primary
+PANIC_ARG="panic=10"
+
+die() { echo "extlinux-boot: $*" >&2; exit 1; }
+
+labels()          { awk '$1=="LABEL"{print $2}' "$CONF"; }
+has_label()       { labels | grep -qx "$1"; }
+current_default() { awk '$1=="DEFAULT"{print $2; exit}' "$CONF"; }
+
+# entry_field <label> <FIELD>  -> value of e.g. INITRD / APPEND inside that LABEL block
+entry_field() {
+  awk -v l="$1" -v f="$2" '
+    $1=="LABEL" { inb = ($2==l); next }
+    inb && $1==f { sub(/^[[:space:]]*[A-Z]+[[:space:]]+/, ""); print; exit }' "$CONF"
+}
+
+backup()      { cp -a "$CONF" "$CONF.prev"; }
+set_default() { sed -i "s/^DEFAULT .*/DEFAULT $1/" "$CONF"; sync; }
+
+# Append panic=10 to a custom entry's APPEND line, so a panic reboots instead of hanging
+ensure_panic() {
+  local l="$1"
+  [[ "$l" == "$STOCK_LABEL" ]] && return 0
+  entry_field "$l" APPEND | grep -q 'panic=' && return 0
+  sed -i "/^LABEL $l\$/,/^LABEL /{/^[[:space:]]*APPEND/s/\$/ $PANIC_ARG/}" "$CONF"
+  echo "added $PANIC_ARG to '$l'"
+}
+
+initrd_has_hook() {
+  local initrd; initrd="$(entry_field "$1" INITRD)"
+  [[ -n "$initrd" && -r "$initrd" ]] || return 1
+  grep -qx "$HOOK_IN_INITRD" <(lsinitramfs "$initrd" 2>/dev/null)
+}
+
+need_writable() { [[ -w "$CONF" ]] || die "cannot write $CONF (run with sudo)"; }
+
+cmd_try() {
+  local label="" fallback=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --fallback) fallback="${2:?--fallback needs a label}"; shift 2 ;;
+      -*) die "unknown option $1" ;;
+      *) label="$1"; shift ;;
+    esac
+  done
+  [[ -n "$label" ]] || die "usage: try <label> [--fallback <label>]"
+  need_writable
+  has_label "$label" || die "no LABEL '$label' in $CONF"
+  # Keep the original fallback if a trial is already armed
+  if [[ -z "$fallback" ]]; then
+    if [[ -f "$ONESHOT" ]]; then read -r fallback < "$ONESHOT"; else fallback="$(current_default)"; fi
+  fi
+  has_label "$fallback" || die "fallback LABEL '$fallback' not in $CONF"
+  [[ "$fallback" != "$label" ]] || die "'$label' is already the fallback/default; nothing to try"
+  initrd_has_hook "$label" || die "initrd of '$label' ($(entry_field "$label" INITRD)) lacks the extlinux-oneshot hook; run 'extlinux-boot install' or update-initramfs for that kernel"
+
+  backup
+  ensure_panic "$label"
+  echo "$fallback" > "$ONESHOT"   # arm first: if interrupted here, DEFAULT is still the fallback
+  sync
+  set_default "$label"
+  echo "armed: next boot -> '$label' once, then '$fallback'. Reboot when ready."
+}
+
+cmd_set_default() {
+  local label="${1:?usage: set-default <label>}"
+  need_writable
+  has_label "$label" || die "no LABEL '$label' in $CONF"
+  backup
+  rm -f "$ONESHOT"
+  set_default "$label"
+  echo "DEFAULT is now '$label' (permanent)."
+}
+
+cmd_cancel() {
+  need_writable
+  [[ -f "$ONESHOT" ]] || { echo "no trial armed"; return 0; }
+  local fallback; read -r fallback < "$ONESHOT"
+  backup
+  set_default "$fallback"
+  rm -f "$ONESHOT"; sync
+  echo "trial cancelled, DEFAULT is '$fallback'."
+}
+
+cmd_status() {
+  echo "running:  $(uname -r)"
+  echo "DEFAULT:  $(current_default)"
+  if [[ -f "$ONESHOT" ]]; then echo "armed:    yes, falls back to '$(cat "$ONESHOT")' on next boot"
+  else echo "armed:    no"; fi
+  echo "entries:"
+  local l hook
+  for l in $(labels); do
+    if [[ "$l" == "$STOCK_LABEL" ]]; then hook="(stock)"
+    elif initrd_has_hook "$l"; then hook="hook ok"
+    else hook="NO HOOK"; fi
+    printf '  %-10s %-8s %s\n' "$l" "$hook" "$(entry_field "$l" INITRD)"
+  done
+}
+
+write_hook() {
+  mkdir -p "$(dirname "$HOOK")"
+  cat > "$HOOK" <<'EOF'
+#!/bin/sh
+# extlinux-oneshot: undo a one-shot `extlinux-boot try` as soon as root is mounted.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case $1 in prereqs) prereqs; exit 0;; esac
+
+CONF="${rootmnt}/boot/extlinux/extlinux.conf"
+ONESHOT="${rootmnt}/boot/extlinux/oneshot"
+[ -f "$ONESHOT" ] || exit 0
+
+read -r FALLBACK < "$ONESHOT"
+if [ -n "$FALLBACK" ] && grep -q "^LABEL ${FALLBACK}\$" "$CONF"; then
+    sed -i "s/^DEFAULT .*/DEFAULT ${FALLBACK}/" "$CONF"
+    echo "extlinux-oneshot: DEFAULT reset to ${FALLBACK}" 2>/dev/null >/dev/kmsg
+fi
+rm -f "$ONESHOT"
+sync
+exit 0
+EOF
+  chmod 755 "$HOOK"
+}
+
+cmd_install() {
+  [[ $EUID -eq 0 ]] || die "install needs sudo"
+  write_hook
+  install -m 755 "$(readlink -f "$0")" /usr/local/sbin/extlinux-boot
+  echo "installed $HOOK and /usr/local/sbin/extlinux-boot"
+
+  local h
+  for h in "${OLD_HOOKS[@]}"; do
+    [[ -e "$h" ]] && { rm -f "$h"; echo "removed old hook $h"; }
+  done
+
+  backup
+  local l
+  for l in $(labels); do ensure_panic "$l"; done
+
+  # Rebuild the initrds that custom entries boot, so they carry the hook
+  local initrd kver
+  for l in $(labels); do
+    [[ "$l" == "$STOCK_LABEL" ]] && continue
+    initrd="$(entry_field "$l" INITRD)"
+    [[ "$initrd" == /boot/initrd.img-* ]] || { echo "skip '$l': initrd '$initrd' not managed by update-initramfs"; continue; }
+    kver="${initrd#/boot/initrd.img-}"
+    [[ -d "/lib/modules/$kver" ]] || { echo "skip '$l': no /lib/modules/$kver"; continue; }
+    echo "== update-initramfs for '$l' ($kver)"
+    update-initramfs -u -k "$kver"
+  done
+  echo
+  cmd_status
+}
+
+case "${1:-status}" in
+  try)         shift; cmd_try "$@" ;;
+  set-default) shift; cmd_set_default "$@" ;;
+  cancel)      cmd_cancel ;;
+  status)      cmd_status ;;
+  install)     cmd_install ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
