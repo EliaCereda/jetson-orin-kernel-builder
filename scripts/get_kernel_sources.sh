@@ -1,8 +1,9 @@
 #!/bin/bash
 # Kernel Source Retrieval and Setup Script for NVIDIA Jetson Developer Kit
-# This script downloads, extracts, and configures the kernel source for Jetson Linux 36.X on 
-# Ubuntu 22.04 Jammy. It ensures required dependencies are installed, provides options for 
-# backing up or replacing existing sources, and sets up the kernel source for compilation.
+# This script downloads, extracts, and configures the kernel source for Jetson Linux 36.X
+# (JetPack 6.X, Ubuntu 22.04 Jammy) and Jetson Linux 39.X (JetPack 7.X, Ubuntu 24.04 Noble).
+# It ensures required dependencies are installed, provides options for backing up or
+# replacing existing sources, and sets up the kernel source for compilation.
 # Logs the entire process for reference.
 #
 # Usage:
@@ -23,6 +24,10 @@
 # MIT License
 
 set -e  # Exit on error
+
+# Shared helpers for locating the kernel source tree
+source "$(dirname "$(readlink -f "$0")")/kernel_paths.sh"
+
 # Set the log directory to ./logs relative to the current working directory
 LOG_DIR="$PWD/logs"
 # Generate a timestamp for the log file name
@@ -72,16 +77,17 @@ SOURCE_FILE="public_sources.tbz2"
 log "Detected L4T version: ${L4T_MAJOR} (${L4T_MINOR})"
 log "Kernel sources directory: $KERNEL_SRC_DIR"
 
-# Check if kernel sources already exist
+# Decide what to do with existing sources. The action is only applied after the
+# new component tarballs are downloaded, so that it can cover every top-level
+# entry they install into $KERNEL_SRC_DIR (kernel/ AND the out-of-tree module
+# trees such as nvidia-oot/, nvgpu/, hwpm/, nvdisplay/, ...). Extracting a new
+# release over stale OOT trees leaves old files behind and breaks the build.
+EXISTING_ACTION="none"
 if [[ -d "$KERNEL_SRC_DIR/kernel" ]]; then
   if [[ "$FORCE_REPLACE" -eq 1 ]]; then
-    log "Forcing deletion of existing kernel sources..."
-    sudo rm -rf "$KERNEL_SRC_DIR/kernel"
+    EXISTING_ACTION="replace"
   elif [[ "$FORCE_BACKUP" -eq 1 ]]; then
-    BACKUP_TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-    BACKUP_DIR="${KERNEL_SRC_DIR}kernel_backup_${BACKUP_TIMESTAMP}"
-    log "Forcing backup of existing kernel sources to $BACKUP_DIR..."
-    sudo mv "$KERNEL_SRC_DIR/kernel" "$BACKUP_DIR"
+    EXISTING_ACTION="backup"
   else
     echo "Kernel sources already exist at $KERNEL_SRC_DIR/kernel."
     echo "What would you like to do?"
@@ -90,17 +96,9 @@ if [[ -d "$KERNEL_SRC_DIR/kernel" ]]; then
     echo "[B]ackup and download fresh sources"
     read -rp "Enter your choice (K/R/B): " USER_CHOICE
     case "$USER_CHOICE" in
-      [Rr]* ) 
-        log "Deleting existing kernel sources..."
-        sudo rm -rf "$KERNEL_SRC_DIR/kernel"
-        ;;
-      [Bb]* ) 
-        BACKUP_TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-        BACKUP_DIR="${KERNEL_SRC_DIR}kernel_backup_${BACKUP_TIMESTAMP}"
-        log "Backing up existing kernel sources to $BACKUP_DIR..."
-        sudo mv "$KERNEL_SRC_DIR/kernel" "$BACKUP_DIR"
-        ;;
-      * ) 
+      [Rr]* ) EXISTING_ACTION="replace" ;;
+      [Bb]* ) EXISTING_ACTION="backup" ;;
+      * )
         log "Keeping existing kernel sources. Skipping download."
         exit 0
         ;;
@@ -112,32 +110,86 @@ log "Downloading kernel sources from: $SOURCE_BASE/$SOURCE_FILE"
 wget -N "$SOURCE_BASE/$SOURCE_FILE"
 
 log "Extracting sources..."
-# Extract kernel source and related components
-tar -xvf "$SOURCE_FILE" Linux_for_Tegra/source/kernel_src.tbz2 \
-                        Linux_for_Tegra/source/kernel_oot_modules_src.tbz2 \
-                        Linux_for_Tegra/source/nvidia_kernel_display_driver_source.tbz2 --strip-components=2
+# Components to pull out of the release tarball. The unified GPU display driver is
+# only shipped starting with Jetson Linux 39.X (JetPack 7.X), so it is optional.
+COMPONENTS=(kernel_src.tbz2 kernel_oot_modules_src.tbz2 nvidia_kernel_display_driver_source.tbz2)
+OPTIONAL_COMPONENTS=(nvidia_unified_gpu_display_driver_source.tbz2)
+
+TAR_MEMBERS=()
+for component in "${COMPONENTS[@]}"; do
+  TAR_MEMBERS+=("Linux_for_Tegra/source/$component")
+done
+
+# Only request optional components that this release actually ships
+for component in "${OPTIONAL_COMPONENTS[@]}"; do
+  if tar -tf "$SOURCE_FILE" "Linux_for_Tegra/source/$component" &> /dev/null; then
+    log "Release includes optional component: $component"
+    COMPONENTS+=("$component")
+    TAR_MEMBERS+=("Linux_for_Tegra/source/$component")
+  fi
+done
+
+tar -xvf "$SOURCE_FILE" "${TAR_MEMBERS[@]}" --strip-components=2
+
+if [[ "$EXISTING_ACTION" != "none" ]]; then
+  # Every top-level entry the components install, plus the OOT build output dir
+  mapfile -t TOP_LEVEL < <(
+    for component in "${COMPONENTS[@]}"; do
+      tar -tf "$component" | sed -e 's|^\./||' | cut -d/ -f1
+    done | grep -v '^$' | sort -u
+  )
+  TOP_LEVEL+=("out")
+
+  if [[ "$EXISTING_ACTION" == "backup" ]]; then
+    BACKUP_TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+    BACKUP_DIR="${KERNEL_SRC_DIR}kernel_backup_${BACKUP_TIMESTAMP}"
+    log "Backing up existing sources to $BACKUP_DIR..."
+    sudo mkdir -p "$BACKUP_DIR"
+  else
+    log "Deleting existing sources..."
+  fi
+
+  for entry in "${TOP_LEVEL[@]}"; do
+    target="${KERNEL_SRC_DIR}${entry}"
+    [[ -e "$target" || -L "$target" ]] || continue
+    if [[ "$EXISTING_ACTION" == "backup" ]]; then
+      log "  moving $target"
+      sudo mv "$target" "$BACKUP_DIR/"
+    else
+      log "  deleting $target"
+      sudo rm -rf "$target"
+    fi
+  done
+fi
 
 # Extract each component separately into /usr/src/
-log "Extracting kernel source..."
-sudo tar -xvf kernel_src.tbz2 -C "$KERNEL_SRC_DIR"
-log "Extracting NVIDIA out-of-tree kernel modules..."
-sudo tar -xvf kernel_oot_modules_src.tbz2 -C "$KERNEL_SRC_DIR"
-log "Extracting NVIDIA display driver source..."
-sudo tar -xvf nvidia_kernel_display_driver_source.tbz2 -C "$KERNEL_SRC_DIR"
+for component in "${COMPONENTS[@]}"; do
+  log "Extracting $component..."
+  sudo tar -xvf "$component" -C "$KERNEL_SRC_DIR"
+done
 
 # Cleanup tarballs
-rm kernel_src.tbz2 kernel_oot_modules_src.tbz2 nvidia_kernel_display_driver_source.tbz2 "$SOURCE_FILE"
+rm "${COMPONENTS[@]}" "$SOURCE_FILE"
 
 log "Kernel sources and modules extracted to $KERNEL_SRC_DIR"
 
+# Locate the extracted kernel source tree. The directory name follows the Ubuntu
+# codename of the release (kernel-jammy-src on 36.X, kernel-noble on 39.X).
+if ! KERNEL_SOURCE_PATH=$(resolve_kernel_src "$KERNEL_SRC_DIR"); then
+  log "[ERROR] Could not locate the kernel source tree under ${KERNEL_SRC_DIR}kernel/"
+  log "Expected one of: ${KNOWN_KERNEL_SRC_DIRS[*]}"
+  exit 1
+fi
+log "Using kernel source tree: $KERNEL_SOURCE_PATH"
+
 # Copy the current kernel config (requires sudo)
 log "Copying current kernel config..."
-sudo zcat /proc/config.gz | sudo tee "${KERNEL_SRC_DIR}kernel/kernel-jammy-src/.config" > /dev/null
+sudo zcat /proc/config.gz | sudo tee "${KERNEL_SOURCE_PATH}/.config" > /dev/null
 
 # Set the local version for the kernel build process
 KERNEL_VERSION=$(uname -r)
 LOCAL_VERSION="-$(echo ${KERNEL_VERSION} | cut -d "-" -f2-)"
-cd ${KERNEL_SRC_DIR}kernel/kernel-jammy-src/
+cd "${KERNEL_SOURCE_PATH}"
 sudo cp .config .config.orig
 sudo bash scripts/config --file .config --set-str LOCALVERSION $LOCAL_VERSION
 
